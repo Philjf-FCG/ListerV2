@@ -11,6 +11,9 @@ const SELECTORS = {
   photoInput: 'input[type="file"][accept*="image"], input[type="file"]',
   saveDraftButton: 'button[data-testid="save-draft-button"]',
   // Deliberately NOT targeting the publish/upload button - we never click it.
+  // Shown only while the form has no photos, so its disappearance means Vinted took them.
+  photoEmptyState: '[data-testid="media-upload-empty-state"]',
+  photoDropzone: '[data-testid="dropzone"]',
 };
 
 const FORBIDDEN_BUTTON_TEXT = /\b(upload|publish|post item|list it)\b/i;
@@ -32,6 +35,8 @@ function showBanner(text, { sticky = false, color = "#2f855a" } = {}) {
     borderRadius: "6px", fontFamily: "sans-serif", fontSize: "13px",
     boxShadow: "0 2px 8px rgba(0,0,0,0.2)", maxWidth: "320px",
   });
+  banner.title = "Click to dismiss";
+  banner.addEventListener?.("click", () => banner.remove());
   document.body.appendChild(banner);
   if (!sticky) setTimeout(() => banner.remove(), 8000);
 }
@@ -66,33 +71,64 @@ function fetchPhotoAsFile(path, filename) {
   });
 }
 
-async function uploadPhotos(listing) {
-  const photoCount = listing.photo_items?.length ?? 0;
-  if (!photoCount) return;
-  const input = document.querySelector(SELECTORS.photoInput);
-  if (!input) {
-    console.warn("[Lister] photo upload input not found - selectors may need updating");
-    return;
+async function waitUntil(predicate, timeoutMs, stepMs = 250) {
+  for (let waited = 0; waited < timeoutMs; waited += stepMs) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, stepMs));
   }
+  return predicate();
+}
+
+// Returns { ok, message } - the caller shows it, so a failure is never silent.
+async function uploadPhotos(listing) {
+  const expected = listing.photo_items?.length ?? 0;
+  if (!expected) return { ok: false, message: "this listing has no photos saved in Lister" };
+
+  let input;
+  try {
+    input = await waitForElement(SELECTORS.photoInput, 10000);
+  } catch {
+    return { ok: false, message: "Vinted's photo upload box wasn't found" };
+  }
+
   const files = [];
-  for (let i = 0; i < photoCount; i++) {
+  let fetchError = "";
+  for (let i = 0; i < expected; i++) {
     try {
-      const file = await fetchPhotoAsFile(
-        `/listings/${listing.id}/photos/${i}`,
-        `photo-${i + 1}.jpg`
-      );
-      files.push(file);
+      files.push(await fetchPhotoAsFile(`/listings/${listing.id}/photos/${i}`, `photo-${i + 1}.jpg`));
     } catch (err) {
+      fetchError = err.message || String(err);
       console.warn(`[Lister] couldn't fetch photo ${i + 1} for upload:`, err);
     }
   }
-  if (!files.length) return;
+  if (!files.length) return { ok: false, message: `couldn't get them from Lister (${fetchError})` };
+
   const dataTransfer = new DataTransfer();
   files.forEach((file) => dataTransfer.items.add(file));
+  const wasEmpty = !!document.querySelector(SELECTORS.photoEmptyState);
+  const accepted = () => !document.querySelector(SELECTORS.photoEmptyState);
   input.files = dataTransfer.files;
   input.dispatchEvent(new Event("change", { bubbles: true }));
   input.dispatchEvent(new Event("input", { bubbles: true }));
-  showBanner(`Lister uploaded ${files.length} photo(s).`);
+
+  if (wasEmpty && !(await waitUntil(accepted, 8000))) {
+    // The file input was ignored - try dropping the files onto the photo area instead.
+    console.warn("[Lister] file input ignored, trying drag and drop");
+    const zone = document.querySelector(SELECTORS.photoDropzone);
+    if (zone) {
+      for (const type of ["dragenter", "dragover", "drop"]) {
+        zone.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer }));
+      }
+    }
+    if (!zone || !(await waitUntil(accepted, 8000))) {
+      return { ok: false, message: "Vinted didn't accept them" };
+    }
+  }
+
+  if (files.length < expected) {
+    return { ok: false, message: `only ${files.length} of ${expected} could be fetched (${fetchError})` };
+  }
+  return { ok: true, message: `${files.length} photo(s)` };
 }
 
 async function fillFromPendingListing() {
@@ -140,17 +176,24 @@ async function fillFromPendingListing() {
       console.log("[Lister] No price to fill");
     }
 
-    await uploadPhotos(listing);
-
-    showBanner("Lister filled the title/description/price/photos. Review and save as draft yourself.");
+    const photos = await uploadPhotos(listing);
+    const version = chrome.runtime.getManifest().version;
+    if (photos.ok) {
+      showBanner(`Lister ${version}: filled the text and ${photos.message}. Check them, then save it yourself.`);
+    } else {
+      showBanner(
+        `Lister ${version}: PHOTOS NOT ADDED - ${photos.message}. Add them by hand, or retry from the popup.`,
+        { sticky: true, color: "#c53030" }
+      );
+    }
 
     const draftBtn = document.querySelector(SELECTORS.saveDraftButton);
-    if (draftBtn && !FORBIDDEN_BUTTON_TEXT.test(draftBtn.textContent || "")) {
+    if (photos.ok && draftBtn && !FORBIDDEN_BUTTON_TEXT.test(draftBtn.textContent || "")) {
       draftBtn.click();
       chrome.runtime.sendMessage({ type: "LISTER_MARK_POSTED", id: listing.id });
       showBanner("Saved as draft on Vinted.");
     } else {
-      console.warn("[Lister] Save-draft button not found or has forbidden text");
+      console.warn("[Lister] Not saving automatically - save the draft yourself");
     }
   } catch (err) {
     // More specific error message to help diagnose
